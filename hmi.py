@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
+import os
 import queue
 import random
 import threading
+import time
 import tkinter as tk
+from datetime import datetime, timezone
 from tkinter import ttk
 
 from prod import ProductionLine, Rejection
-from telemetry import InfluxDBWriter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,15 +20,103 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BG = "#111827"
-PANEL = "#1f2937"
-HEADER = "#0b1220"
+
+class InfluxDBWriter(threading.Thread):
+    """Write HMI snapshots off the UI thread when InfluxDB is available."""
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True, name="InfluxDBWriter")
+        self._queue: queue.Queue[dict | None] = queue.Queue(maxsize=120)
+        self._accepting = threading.Event()
+        self._stop_event = threading.Event()
+
+    def push(self, data: dict) -> None:
+        if not self._accepting.is_set():
+            return
+        try:
+            self._queue.put_nowait(data)
+        except queue.Full:
+            logger.warning("InfluxDB telemetry queue is full; dropping a data point")
+
+    def stop(self) -> None:
+        self._accepting.clear()
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def run(self) -> None:
+        try:
+            from influxdb_client import InfluxDBClient, Point
+            from influxdb_client.client.write_api import SYNCHRONOUS
+        except ImportError:
+            logger.warning(
+                "InfluxDB telemetry disabled: install with "
+                "'python -m pip install influxdb-client'"
+            )
+            return
+
+        url = os.getenv("INFLUX_URL", "http://localhost:8086")
+        token = os.getenv("INFLUX_TOKEN", "chair-demo-token")
+        org = os.getenv("INFLUX_ORG", "chair-factory")
+        bucket = os.getenv("INFLUX_BUCKET", "factory")
+        try:
+            client = InfluxDBClient(url=url, token=token, org=org, timeout=3000)
+            write_api = client.write_api(write_options=SYNCHRONOUS)
+        except Exception:
+            logger.exception("Could not initialize the InfluxDB telemetry client")
+            return
+
+        try:
+            self._accepting.set()
+            while not self._stop_event.is_set():
+                try:
+                    data = self._queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if data is None:
+                    break
+                point = (
+                    Point("chair_line")
+                    .tag("line", "A")
+                    .field("chairs_produced", int(data["chairs_produced"]))
+                    .field("rejects", int(data["rejects"]))
+                    .field("defect_rate", float(data["defect_rate"]))
+                    .field("state", str(data["state"]))
+                    .time(datetime.now(timezone.utc))
+                )
+                try:
+                    write_api.write(bucket=bucket, org=org, record=point)
+                except Exception:
+                    logger.exception("Could not write chair-line telemetry to InfluxDB")
+        finally:
+            self._accepting.clear()
+            client.close()
+
+
+# ── Theme ────────────────────────────────────────────────────────────────────
+BG = "#0b1120"
+SURFACE = "#131c2e"
+SURFACE_2 = "#1c2840"
+BORDER = "#26334d"
+FG = "#e6edf7"
+MUTED = "#8b9bb4"
+SUBTLE = "#5b6b86"
 ACCENT = "#38bdf8"
-GREEN = "#34d399"
-RED = "#fb7185"
-AMBER = "#fbbf24"
-FG = "#e5e7eb"
-MUTED = "#94a3b8"
+ACCENT_DIM = "#0c3a52"
+GREEN = "#22c55e"
+GREEN_HOVER = "#16a34a"
+RED = "#ef4444"
+RED_HOVER = "#dc2626"
+RED_DIM = "#4a1620"
+AMBER = "#f59e0b"
+BLUE = "#3b82f6"
+BLUE_HOVER = "#2563eb"
+DISABLED_BG = "#1f2a3f"
+DISABLED_FG = "#4b5a75"
+
+FONT = "Segoe UI"
 
 COMPONENTS = ("seat", "backrest", "legs", "fasteners")
 COMPONENT_COLORS = {
@@ -34,22 +124,41 @@ COMPONENT_COLORS = {
     "backrest": "#c084fc",
     "legs": "#34d399",
     "fasteners": "#fb923c",
-    "chair": "#fbbf24",
 }
+MAIN_LINE = (
+    ("assembly", "Assembly"),
+    ("final_qc", "Final QC"),
+    ("packaging", "Packaging"),
+    ("shipped", "Shipped"),
+)
+COLUMN_TITLES = ("FABRICATE", "INSPECT", "BUFFER", "ASSEMBLE", "VERIFY", "PACK", "SHIP")
+
 STAGES = {
-    "make_seat": "SEAT\nFABRICATION",
-    "qc_seat": "SEAT\nQC",
-    "make_backrest": "BACKREST\nFABRICATION",
-    "qc_backrest": "BACKREST\nQC",
-    "make_legs": "LEG\nFABRICATION",
-    "qc_legs": "LEG\nQC",
-    "make_fasteners": "FASTENER\nPREP",
-    "qc_fasteners": "FASTENER\nQC",
-    "assembly": "ASSEMBLY",
-    "final_qc": "FINAL\nINSPECTION",
-    "packaging": "PACKAGING",
-    "shipped": "READY TO\nSHIP",
+    "make_seat": "Making seat",
+    "qc_seat": "Inspecting seat",
+    "bin_seat": "Seat buffered",
+    "make_backrest": "Making backrest",
+    "qc_backrest": "Inspecting backrest",
+    "bin_backrest": "Backrest buffered",
+    "make_legs": "Making chair legs",
+    "qc_legs": "Inspecting legs",
+    "bin_legs": "Legs buffered",
+    "make_fasteners": "Preparing fasteners",
+    "qc_fasteners": "Inspecting fasteners",
+    "bin_fasteners": "Fasteners buffered",
+    "assembly": "Assembling chair",
+    "final_qc": "Final inspection",
+    "packaging": "Packaging chair",
+    "shipped": "Chair ready to ship",
 }
+STATUS_COLORS = {
+    "idle": MUTED,
+    "running": GREEN,
+    "stopping": AMBER,
+    "stopped": AMBER,
+    "fault": RED,
+}
+
 EVENT_STAGE = "stage"
 EVENT_REJECT = "reject"
 EVENT_PRODUCT = "product"
@@ -57,6 +166,59 @@ EVENT_STATUS = "status"
 EVENT_STOPPED = "stopped"
 EVENT_ERROR = "error"
 STAGE_DELAY = 0.35
+FLASH_MS = 700
+
+
+class FlatButton(tk.Label):
+    """A flat, hoverable button that looks the same on every platform."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        text: str,
+        color: str,
+        hover: str,
+        command,
+        *,
+        enabled: bool = True,
+    ) -> None:
+        super().__init__(
+            parent,
+            text=text,
+            font=(FONT, 11, "bold"),
+            padx=26,
+            pady=11,
+            bd=0,
+        )
+        self._color = color
+        self._hover = hover
+        self._command = command
+        self._enabled = enabled
+        self.bind("<Enter>", lambda _e: self._enabled and self.configure(bg=self._hover))
+        self.bind("<Leave>", lambda _e: self._enabled and self.configure(bg=self._color))
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self.set_enabled(enabled)
+
+    def _on_click(self, _event) -> None:
+        if self._enabled:
+            self._command()
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        self.configure(
+            bg=self._color if enabled else DISABLED_BG,
+            fg="#ffffff" if enabled else DISABLED_FG,
+            cursor="hand2" if enabled else "arrow",
+        )
+
+
+def _round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r, **kw) -> int:
+    pts = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, **kw)
 
 
 class ChairLineHMI(tk.Tk):
@@ -64,7 +226,8 @@ class ChairLineHMI(tk.Tk):
         super().__init__()
         self.title("Chair Production Line | Operator HMI")
         self.configure(bg=BG)
-        self.minsize(1000, 700)
+        self.geometry("1200x880")
+        self.minsize(1000, 760)
         self._events: queue.Queue[dict] = queue.Queue()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
@@ -73,220 +236,392 @@ class ChairLineHMI(tk.Tk):
         self._closed = False
         self._produced = 0
         self._rejects = 0
+        self._run_seconds = 0.0
+        self._run_started: float | None = None
         self._active_stage: str | None = None
-        self._stage_shapes: dict[str, tuple[int, int]] = {}
+        self._flashing: dict[str, str] = {}
+        self._stage_items: dict[str, tuple[int, int]] = {}
         self._influx = InfluxDBWriter()
         self._influx.start()
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(50, self._poll_events)
+        self.after(500, self._tick)
 
+    # ── Layout ───────────────────────────────────────────────────────────────
     def _build_ui(self) -> None:
-        header = tk.Frame(self, bg=HEADER, padx=22, pady=14)
-        header.pack(fill="x")
-        tk.Label(
-            header,
-            text="CHAIR PRODUCTION LINE",
-            bg=HEADER,
-            fg=ACCENT,
-            font=("Segoe UI", 19, "bold"),
-        ).pack(side="left")
-        self._status_var = tk.StringVar(value="IDLE  |  Ready to start")
-        tk.Label(
-            header,
-            textvariable=self._status_var,
-            bg=HEADER,
-            fg=AMBER,
-            font=("Segoe UI", 11, "bold"),
-        ).pack(side="right")
+        self._build_header()
 
-        controls = tk.Frame(self, bg=BG, padx=22, pady=16)
-        controls.pack(fill="x")
+        content = tk.Frame(self, bg=BG, padx=28, pady=20)
+        content.pack(fill="both", expand=True)
+
+        self._build_kpis(content)
+        self._build_controls(content)
+        self._build_pipeline(content)
+        self._build_log(content)
+
+    def _build_header(self) -> None:
+        header = tk.Frame(self, bg=SURFACE, padx=28, pady=16)
+        header.pack(fill="x")
+        tk.Frame(self, bg=BORDER, height=1).pack(fill="x")
+
+        titles = tk.Frame(header, bg=SURFACE)
+        titles.pack(side="left")
+        tk.Label(
+            titles, text="Chair Production Line", bg=SURFACE, fg=FG,
+            font=(FONT, 19, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            titles, text="Operator HMI  ·  Station 01", bg=SURFACE, fg=MUTED,
+            font=(FONT, 10),
+        ).pack(anchor="w")
+
+        pill = tk.Frame(header, bg=SURFACE_2, padx=14, pady=7)
+        pill.pack(side="right")
+        self._status_dot = tk.Label(
+            pill, text="●", bg=SURFACE_2, fg=MUTED, font=(FONT, 12)
+        )
+        self._status_dot.pack(side="left", padx=(0, 6))
+        self._status_var = tk.StringVar(value="IDLE")
+        self._status_label = tk.Label(
+            pill, textvariable=self._status_var, bg=SURFACE_2, fg=FG,
+            font=(FONT, 10, "bold"),
+        )
+        self._status_label.pack(side="left")
+
+    def _card(self, parent: tk.Misc, **pack) -> tk.Frame:
+        card = tk.Frame(
+            parent, bg=SURFACE, highlightbackground=BORDER,
+            highlightthickness=1, bd=0,
+        )
+        if pack:
+            card.pack(**pack)
+        return card
+
+    def _section_title(self, parent: tk.Misc, text: str, bg: str = BG) -> tk.Label:
+        label = tk.Label(parent, text=text, bg=bg, fg=MUTED, font=(FONT, 9, "bold"))
+        return label
+
+    def _build_kpis(self, parent: tk.Misc) -> None:
+        row = tk.Frame(parent, bg=BG)
+        row.pack(fill="x", pady=(0, 16))
+        for col in range(4):
+            row.columnconfigure(col, weight=1, uniform="kpi")
+
         self._produced_var = tk.StringVar(value="0")
         self._rejects_var = tk.StringVar(value="0")
-        self._counter_tile(controls, "GOOD CHAIRS", self._produced_var, GREEN)
-        self._counter_tile(controls, "REJECTED ITEMS", self._rejects_var, RED)
+        self._yield_var = tk.StringVar(value="—")
+        self._rate_var = tk.StringVar(value="0.0")
+        self._runtime_var = tk.StringVar(value="Run time 00:00:00")
 
-        buttons = tk.Frame(controls, bg=BG)
-        buttons.pack(side="right", padx=(18, 0))
-        self._start_button = self._button(
-            buttons, "START", GREEN, self._start, fg="#052e16"
-        )
-        self._stop_button = self._button(
-            buttons, "STOP", RED, self._stop, fg="#450a0a", state="disabled"
-        )
-        self._reset_button = self._button(
-            buttons, "RESET", ACCENT, self._reset, fg="#082f49"
-        )
+        self._kpi_tile(row, 0, "GOOD CHAIRS", self._produced_var, GREEN, "Packaged & shipped")
+        self._kpi_tile(row, 1, "REJECTED", self._rejects_var, RED, "Parts and chairs scrapped")
+        self._kpi_tile(row, 2, "FIRST-PASS YIELD", self._yield_var, ACCENT, "Good ÷ total output")
+        self._kpi_tile(row, 3, "THROUGHPUT / MIN", self._rate_var, AMBER, self._runtime_var)
 
+    def _kpi_tile(
+        self,
+        parent: tk.Frame,
+        col: int,
+        label: str,
+        value: tk.StringVar,
+        color: str,
+        caption: str | tk.StringVar,
+    ) -> None:
+        tile = self._card(parent)
+        tile.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0 if col == 3 else 8))
+        tk.Frame(tile, bg=color, height=3).pack(fill="x")
+        inner = tk.Frame(tile, bg=SURFACE, padx=18, pady=14)
+        inner.pack(fill="both", expand=True)
+        tk.Label(inner, text=label, bg=SURFACE, fg=MUTED, font=(FONT, 9, "bold")).pack(anchor="w")
         tk.Label(
-            self,
-            text="PROCESS FLOW  |  Four inspected components are assembled into each chair",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", padx=24, pady=(4, 8))
-        self._build_pipeline()
+            inner, textvariable=value, bg=SURFACE, fg=FG, font=(FONT, 28, "bold"),
+        ).pack(anchor="w", pady=(2, 0))
+        caption_kw = {"textvariable": caption} if isinstance(caption, tk.StringVar) else {"text": caption}
+        tk.Label(inner, bg=SURFACE, fg=SUBTLE, font=(FONT, 9), **caption_kw).pack(anchor="w")
 
-        quality = tk.Frame(self, bg=BG, padx=22, pady=10)
-        quality.pack(fill="x")
-        self._quality_var = tk.StringVar(value="First-pass yield: —")
+    def _build_controls(self, parent: tk.Misc) -> None:
+        bar = self._card(parent, fill="x", pady=(0, 16))
+        inner = tk.Frame(bar, bg=SURFACE, padx=18, pady=14)
+        inner.pack(fill="x")
+
+        self._start_button = FlatButton(inner, "▶  START", GREEN, GREEN_HOVER, self._start)
+        self._start_button.pack(side="left", padx=(0, 10))
+        self._stop_button = FlatButton(
+            inner, "■  STOP", RED, RED_HOVER, self._stop, enabled=False
+        )
+        self._stop_button.pack(side="left", padx=(0, 10))
+        self._reset_button = FlatButton(inner, "↺  RESET", BLUE, BLUE_HOVER, self._reset)
+        self._reset_button.pack(side="left")
+
+        step_box = tk.Frame(inner, bg=SURFACE)
+        step_box.pack(side="right")
         tk.Label(
-            quality,
-            textvariable=self._quality_var,
-            bg=BG,
-            fg=FG,
-            font=("Segoe UI", 11),
-        ).pack(side="left")
+            step_box, text="CURRENT STEP", bg=SURFACE, fg=MUTED, font=(FONT, 9, "bold"),
+        ).pack(anchor="e")
+        self._step_var = tk.StringVar(value="Ready to start")
         tk.Label(
-            quality,
-            text="Parts: seat • backrest • four legs • fasteners",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 10),
+            step_box, textvariable=self._step_var, bg=SURFACE, fg=ACCENT,
+            font=(FONT, 14, "bold"),
+        ).pack(anchor="e")
+
+    def _build_pipeline(self, parent: tk.Misc) -> None:
+        card = self._card(parent, fill="x", pady=(0, 16))
+        head = tk.Frame(card, bg=SURFACE, padx=18, pady=12)
+        head.pack(fill="x")
+        self._section_title(head, "PROCESS FLOW", bg=SURFACE).pack(side="left")
+        legend = tk.Frame(head, bg=SURFACE)
+        legend.pack(side="right")
+        for text, color in (("Active", ACCENT), ("Rejected", RED), ("Idle", SUBTLE)):
+            tk.Label(legend, text="■", bg=SURFACE, fg=color, font=(FONT, 10)).pack(side="left")
+            tk.Label(legend, text=text, bg=SURFACE, fg=MUTED, font=(FONT, 9)).pack(
+                side="left", padx=(3, 12)
+            )
+
+        self._canvas = tk.Canvas(card, bg=SURFACE, height=230, highlightthickness=0, bd=0)
+        self._canvas.pack(fill="x", padx=12, pady=(0, 12))
+        self._canvas.bind("<Configure>", lambda _e: self._draw_pipeline())
+
+    def _draw_pipeline(self) -> None:
+        c = self._canvas
+        c.delete("all")
+        self._stage_items.clear()
+        width = max(c.winfo_width(), 600)
+        height = max(c.winfo_height(), 200)
+
+        margin = 10
+        top = 26
+        cols = len(COLUMN_TITLES)
+        col_w = (width - 2 * margin) / cols
+        box_w = min(col_w * 0.78, 150)
+        row_h = (height - top - margin) / len(COMPONENTS)
+        box_h = min(row_h * 0.66, 40)
+        center_y = top + (height - top - margin) / 2
+
+        def col_x(i: int) -> float:
+            return margin + col_w * i + col_w / 2
+
+        for i, title in enumerate(COLUMN_TITLES):
+            c.create_text(col_x(i), 10, text=title, fill=SUBTLE, font=(FONT, 8, "bold"))
+
+        arrow = {"fill": BORDER, "width": 2, "arrow": "last", "arrowshape": (8, 9, 4)}
+        join_x = col_x(2) + box_w / 2 + (col_w - box_w) / 2
+
+        for row, name in enumerate(COMPONENTS):
+            y = top + row_h * row + row_h / 2
+            label = name.title()
+            for col, prefix, text in (
+                (0, "make", label),
+                (1, "qc", f"QC {label}"),
+                (2, "bin", "Buffer"),
+            ):
+                cx = col_x(col)
+                w = box_w * (0.7 if prefix == "bin" else 1)
+                self._stage_box(f"{prefix}_{name}", cx - w / 2, y - box_h / 2,
+                                cx + w / 2, y + box_h / 2, text)
+            # Component colour marker on the fabrication box.
+            x0 = col_x(0) - box_w / 2
+            c.create_oval(x0 + 9, y - 4, x0 + 17, y + 4, fill=COMPONENT_COLORS[name], outline="")
+
+            c.create_line(col_x(0) + box_w / 2 + 3, y, col_x(1) - box_w / 2 - 3, y, **arrow)
+            c.create_line(col_x(1) + box_w / 2 + 3, y, col_x(2) - box_w * 0.35 - 3, y, **arrow)
+            c.create_line(col_x(2) + box_w * 0.35 + 3, y, join_x, y, join_x, center_y,
+                          fill=BORDER, width=2)
+
+        c.create_line(join_x, center_y, col_x(3) - box_w / 2 - 3, center_y, **arrow)
+
+        main_h = box_h * 1.7
+        for i, (stage, text) in enumerate(MAIN_LINE):
+            cx = col_x(3 + i)
+            self._stage_box(stage, cx - box_w / 2, center_y - main_h / 2,
+                            cx + box_w / 2, center_y + main_h / 2, text, bold=True)
+            if i < len(MAIN_LINE) - 1:
+                c.create_line(cx + box_w / 2 + 3, center_y,
+                              col_x(4 + i) - box_w / 2 - 3, center_y, **arrow)
+
+        for stage in self._stage_items:
+            self._style_stage(stage)
+
+    def _stage_box(self, stage, x1, y1, x2, y2, text, *, bold=False) -> None:
+        rect = _round_rect(self._canvas, x1, y1, x2, y2, 10, width=1.5)
+        label = self._canvas.create_text(
+            (x1 + x2) / 2, (y1 + y2) / 2, text=text,
+            font=(FONT, 10 if bold else 9, "bold" if bold else "normal"),
+        )
+        self._stage_items[stage] = (rect, label)
+
+    def _style_stage(self, stage: str) -> None:
+        items = self._stage_items.get(stage)
+        if items is None:
+            return
+        rect, label = items
+        if stage in self._flashing:
+            fill, outline, fg = RED_DIM, RED, "#ffffff"
+        elif stage == self._active_stage:
+            fill, outline, fg = ACCENT_DIM, ACCENT, "#ffffff"
+        else:
+            fill, outline, fg = SURFACE_2, BORDER, MUTED
+        self._canvas.itemconfigure(rect, fill=fill, outline=outline)
+        self._canvas.itemconfigure(label, fill=fg)
+
+    def _set_active_stage(self, stage: str | None) -> None:
+        previous, self._active_stage = self._active_stage, stage
+        if previous:
+            self._style_stage(previous)
+        if stage:
+            self._style_stage(stage)
+
+    def _flash_stage(self, stage: str) -> None:
+        if stage in self._flashing:
+            self.after_cancel(self._flashing[stage])
+
+        def clear() -> None:
+            self._flashing.pop(stage, None)
+            if not self._closed:
+                self._style_stage(stage)
+
+        self._flashing[stage] = self.after(FLASH_MS, clear)
+        self._style_stage(stage)
+
+    def _build_log(self, parent: tk.Misc) -> None:
+        card = self._card(parent, fill="both", expand=True)
+        head = tk.Frame(card, bg=SURFACE, padx=18, pady=12)
+        head.pack(fill="x")
+        self._section_title(head, "DEFECT LOG", bg=SURFACE).pack(side="left")
+        self._log_count_var = tk.StringVar(value="0 events")
+        tk.Label(
+            head, textvariable=self._log_count_var, bg=SURFACE, fg=SUBTLE, font=(FONT, 9),
         ).pack(side="right")
 
-        log_frame = tk.Frame(self, bg=BG, padx=22, pady=8)
-        log_frame.pack(fill="both", expand=True)
-        tk.Label(
-            log_frame,
-            text="QUALITY / MACHINE EVENT LOG",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure(
             "Chair.Treeview",
-            background=PANEL,
+            background=SURFACE,
             foreground=FG,
-            fieldbackground=PANEL,
-            rowheight=27,
-            font=("Segoe UI", 10),
+            fieldbackground=SURFACE,
+            bordercolor=SURFACE,
+            borderwidth=0,
+            rowheight=28,
+            font=(FONT, 10),
+        )
+        style.map(
+            "Chair.Treeview",
+            background=[("selected", ACCENT_DIM)],
+            foreground=[("selected", "#ffffff")],
         )
         style.configure(
             "Chair.Treeview.Heading",
-            background=HEADER,
-            foreground=ACCENT,
-            font=("Segoe UI", 10, "bold"),
+            background=SURFACE_2,
+            foreground=MUTED,
+            bordercolor=BORDER,
+            relief="flat",
+            padding=(8, 6),
+            font=(FONT, 9, "bold"),
         )
+        style.map("Chair.Treeview.Heading", background=[("active", BORDER)])
+        style.layout("Chair.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.configure(
+            "Chair.Vertical.TScrollbar",
+            background=SURFACE_2,
+            troughcolor=SURFACE,
+            bordercolor=SURFACE,
+            arrowcolor=MUTED,
+            lightcolor=SURFACE_2,
+            darkcolor=SURFACE_2,
+            gripcount=0,
+            relief="flat",
+        )
+        style.map(
+            "Chair.Vertical.TScrollbar",
+            background=[("active", BORDER), ("disabled", SURFACE), ("!disabled", SURFACE_2)],
+            arrowcolor=[("disabled", SUBTLE)],
+        )
+
+        body = tk.Frame(card, bg=SURFACE, padx=12)
+        body.pack(fill="both", expand=True, pady=(0, 12))
         self._log = ttk.Treeview(
-            log_frame,
-            columns=("item", "station", "reason"),
+            body,
+            columns=("time", "item", "station", "reason"),
             show="headings",
             style="Chair.Treeview",
-            height=9,
+            height=7,
         )
-        for col, width in (("item", 180), ("station", 200), ("reason", 520)):
-            self._log.heading(col, text=col.title())
-            self._log.column(col, width=width, anchor="w")
-        scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self._log.yview)
+        for col, title, width, stretch in (
+            ("time", "Time", 90, False),
+            ("item", "Item", 170, False),
+            ("station", "Station", 180, False),
+            ("reason", "Reason", 480, True),
+        ):
+            self._log.heading(col, text=title, anchor="w")
+            self._log.column(col, width=width, anchor="w", stretch=stretch)
+        scrollbar = ttk.Scrollbar(
+            body, orient="vertical", command=self._log.yview,
+            style="Chair.Vertical.TScrollbar",
+        )
         self._log.configure(yscrollcommand=scrollbar.set)
         self._log.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        self._log.tag_configure("reject", foreground=RED)
+        self._log.tag_configure("odd", background=SURFACE)
+        self._log.tag_configure("even", background="#162036")
+        self._log.tag_configure("fault", foreground=RED)
 
-    def _counter_tile(
-        self, parent: tk.Frame, label: str, value: tk.StringVar, color: str
-    ) -> None:
-        tile = tk.Frame(parent, bg=PANEL, padx=22, pady=9)
-        tile.pack(side="left", padx=(0, 10))
-        tk.Label(tile, text=label, bg=PANEL, fg=MUTED, font=("Segoe UI", 9)).pack()
-        tk.Label(
-            tile, textvariable=value, bg=PANEL, fg=color, font=("Segoe UI", 27, "bold")
-        ).pack()
+    # ── State helpers ────────────────────────────────────────────────────────
+    def _set_status(self, text: str, kind: str) -> None:
+        self._status_var.set(text.upper())
+        self._status_dot.configure(fg=STATUS_COLORS.get(kind, MUTED))
 
-    def _button(
-        self,
-        parent: tk.Frame,
-        text: str,
-        color: str,
-        command,
-        *,
-        fg: str,
-        state: str = "normal",
-    ) -> tk.Button:
-        button = tk.Button(
-            parent,
-            text=text,
-            command=command,
-            state=state,
-            bg=color,
-            fg=fg,
-            activebackground=color,
-            relief="flat",
-            width=9,
-            padx=8,
-            pady=9,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
+    def _add_log_row(self, item: str, station: str, reason: str, *, fault: bool = False) -> None:
+        count = len(self._log.get_children())
+        tags = ["even" if count % 2 else "odd"]
+        if fault:
+            tags.append("fault")
+        self._log.insert(
+            "", "end",
+            values=(time.strftime("%H:%M:%S"), item, station, reason),
+            tags=tags,
         )
-        button.pack(side="left", padx=4)
-        return button
+        self._log.yview_moveto(1.0)
+        self._log_count_var.set(f"{count + 1} event{'s' if count else ''}")
 
-    def _build_pipeline(self) -> None:
-        canvas = tk.Canvas(
-            self, width=950, height=245, bg=PANEL, highlightthickness=0
-        )
-        self._pipeline_canvas = canvas
-        canvas.pack(fill="x", padx=22, pady=4)
-        lane_y = {"seat": 38, "backrest": 82, "legs": 126, "fasteners": 170}
-        x_make, x_qc, x_assembly, x_final, x_pack = 75, 235, 475, 665, 840
+    def _elapsed(self) -> float:
+        extra = time.monotonic() - self._run_started if self._run_started else 0.0
+        return self._run_seconds + extra
 
-        for name in COMPONENTS:
-            y = lane_y[name]
-            canvas.create_line(x_make + 50, y, x_qc - 50, y, fill="#64748b", arrow=tk.LAST)
-            canvas.create_line(x_qc + 50, y, x_assembly - 65, 106, fill="#64748b", arrow=tk.LAST)
-            self._draw_stage(canvas, x_make, y, f"MAKE\n{name.upper()}", f"make_{name}")
-            self._draw_stage(canvas, x_qc, y, f"QC\n{name.upper()}", f"qc_{name}")
+    def _tick(self) -> None:
+        if self._closed:
+            return
+        elapsed = self._elapsed()
+        h, rem = divmod(int(elapsed), 3600)
+        m, s = divmod(rem, 60)
+        self._runtime_var.set(f"Run time {h:02d}:{m:02d}:{s:02d}")
+        rate = self._produced / (elapsed / 60) if elapsed >= 1 else 0.0
+        self._rate_var.set(f"{rate:.1f}")
+        self.after(500, self._tick)
 
-        self._draw_stage(canvas, x_assembly, 106, "FRAME\nASSEMBLY", "assembly")
-        self._draw_stage(canvas, x_final, 106, "FINAL\nINSPECTION", "final_qc")
-        self._draw_stage(canvas, x_pack, 106, "PACK &\nSHIP", "packaging")
-        canvas.create_line(x_assembly + 52, 106, x_final - 52, 106, fill="#64748b", arrow=tk.LAST)
-        canvas.create_line(x_final + 52, 106, x_pack - 52, 106, fill="#64748b", arrow=tk.LAST)
-        tk.Label(
-            self,
-            text="Fabricate & inspect parts  →  Join chair frame  →  Final QC  →  Pack",
-            bg=BG,
-            fg=MUTED,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", padx=26, pady=(2, 0))
+    @staticmethod
+    def _station_stage(station: str) -> str | None:
+        lowered = station.lower()
+        if lowered.startswith("qc "):
+            return f"qc_{lowered[3:]}"
+        if lowered.startswith("final"):
+            return "final_qc"
+        return None
 
-    def _draw_stage(self, canvas: tk.Canvas, x: int, y: int, label: str, key: str) -> None:
-        rect = canvas.create_rectangle(
-            x - 52, y - 16, x + 52, y + 16,
-            fill=BG, outline="#64748b", width=1,
-        )
-        text = canvas.create_text(
-            x, y, text=label, fill=MUTED, font=("Segoe UI", 7, "bold"), justify="center"
-        )
-        self._stage_shapes[key] = (rect, text)
-
-    def _highlight(self, stage: str, component: str) -> None:
-        if self._active_stage in self._stage_shapes:
-            old_rect, old_text = self._stage_shapes[self._active_stage]
-            self._pipeline_canvas.itemconfigure(old_rect, fill=BG, outline="#64748b")
-            self._pipeline_canvas.itemconfigure(old_text, fill=MUTED)
-        self._active_stage = stage
-        if stage in self._stage_shapes:
-            rect, text = self._stage_shapes[stage]
-            color = COMPONENT_COLORS.get(component, ACCENT)
-            self._pipeline_canvas.itemconfigure(rect, fill=color, outline=color)
-            self._pipeline_canvas.itemconfigure(text, fill="#111827")
-
+    # ── Controls ─────────────────────────────────────────────────────────────
     def _start(self) -> None:
         if self._running or self._faulted:
             return
         self._running = True
         self._stop_event.clear()
         random.seed()
-        self._status_var.set("RUNNING  |  Production line active")
-        self._start_button.configure(state="disabled")
-        self._stop_button.configure(state="normal")
-        self._reset_button.configure(state="disabled")
+        self._run_started = time.monotonic()
+        self._set_status("Running", "running")
+        self._step_var.set("Starting line")
+        self._start_button.set_enabled(False)
+        self._stop_button.set_enabled(True)
+        self._reset_button.set_enabled(False)
         self._worker = threading.Thread(target=self._run_line, daemon=True)
         self._worker.start()
         self._push_telemetry()
@@ -304,7 +639,7 @@ class ChairLineHMI(tk.Tk):
             stop_event=self._stop_event,
             stage_delay=STAGE_DELAY,
         )
-        self._events.put({"type": EVENT_STATUS, "message": "RUNNING  |  Production line active"})
+        self._events.put({"type": EVENT_STATUS, "message": "Running"})
         try:
             while not self._stop_event.is_set():
                 chair = line.produce_one()
@@ -319,8 +654,8 @@ class ChairLineHMI(tk.Tk):
     def _stop(self) -> None:
         if self._running:
             self._stop_event.set()
-            self._status_var.set("STOPPING  |  Finishing current operation")
-            self._stop_button.configure(state="disabled")
+            self._set_status("Stopping…", "stopping")
+            self._stop_button.set_enabled(False)
 
     def _reset(self) -> None:
         if self._running:
@@ -328,40 +663,38 @@ class ChairLineHMI(tk.Tk):
         self._faulted = False
         self._produced = 0
         self._rejects = 0
+        self._run_seconds = 0.0
+        self._run_started = None
         self._produced_var.set("0")
         self._rejects_var.set("0")
-        self._quality_var.set("First-pass yield: —")
+        self._yield_var.set("—")
+        self._rate_var.set("0.0")
         self._log.delete(*self._log.get_children())
-        self._status_var.set("IDLE  |  Counters reset")
-        self._reset_pipeline()
+        self._log_count_var.set("0 events")
+        self._set_status("Idle", "idle")
+        self._step_var.set("Ready to start")
+        self._start_button.set_enabled(True)
+        self._set_active_stage(None)
         self._push_telemetry()
 
-    def _reset_pipeline(self) -> None:
-        for rect, text in self._stage_shapes.values():
-            self._pipeline_canvas.itemconfigure(rect, fill=BG, outline="#64748b")
-            self._pipeline_canvas.itemconfigure(text, fill=MUTED)
-        self._active_stage = None
-
+    # ── Event loop ───────────────────────────────────────────────────────────
     def _poll_events(self) -> None:
         try:
             while True:
                 event = self._events.get_nowait()
                 event_type = event["type"]
                 if event_type == EVENT_STAGE:
-                    self._highlight(event["stage"], event["component"])
-                    label = STAGES.get(event["stage"], event["stage"].upper())
-                    self._status_var.set(f"RUNNING  |  {label.replace(chr(10), ' ')}")
+                    stage = event["stage"]
+                    self._step_var.set(STAGES.get(stage, stage.replace("_", " ").title()))
+                    self._set_active_stage(stage)
                 elif event_type == EVENT_REJECT:
                     rejection: Rejection = event["rejection"]
                     self._rejects += 1
                     self._rejects_var.set(str(self._rejects))
-                    self._log.insert(
-                        "",
-                        "end",
-                        values=(rejection.item, rejection.station, rejection.reason),
-                        tags=("reject",),
-                    )
-                    self._log.yview_moveto(1.0)
+                    self._add_log_row(rejection.item, rejection.station, rejection.reason)
+                    stage = self._station_stage(rejection.station)
+                    if stage:
+                        self._flash_stage(stage)
                     self._update_quality()
                     self._push_telemetry()
                 elif event_type == EVENT_PRODUCT:
@@ -370,27 +703,27 @@ class ChairLineHMI(tk.Tk):
                     self._update_quality()
                     self._push_telemetry()
                 elif event_type == EVENT_STATUS:
-                    self._status_var.set(event["message"])
+                    self._set_status(event["message"], "running")
                 elif event_type == EVENT_ERROR:
                     self._faulted = True
-                    self._status_var.set(f"FAULT  |  {event['message']}")
-                    self._log.insert(
-                        "", "end", values=("Machine", "Production line", event["message"]),
-                        tags=("reject",),
-                    )
+                    self._set_status("Fault", "fault")
+                    self._step_var.set(event["message"])
+                    self._add_log_row("Machine", "Production line", event["message"], fault=True)
                 elif event_type == EVENT_STOPPED:
                     self._running = False
+                    if self._run_started is not None:
+                        self._run_seconds += time.monotonic() - self._run_started
+                        self._run_started = None
                     if not self._closed:
                         if self._faulted:
-                            self._status_var.set("FAULT  |  Reset required before restart")
+                            self._set_status("Fault — reset required", "fault")
                         else:
-                            self._status_var.set("IDLE  |  Production line stopped")
-                        self._start_button.configure(
-                            state="disabled" if self._faulted else "normal"
-                        )
-                        self._stop_button.configure(state="disabled")
-                        self._reset_button.configure(state="normal")
-                        self._reset_pipeline()
+                            self._set_status("Stopped", "stopped")
+                            self._step_var.set("Line stopped")
+                        self._set_active_stage(None)
+                        self._start_button.set_enabled(not self._faulted)
+                        self._stop_button.set_enabled(False)
+                        self._reset_button.set_enabled(True)
                         self._push_telemetry()
         except queue.Empty:
             pass
@@ -400,7 +733,7 @@ class ChairLineHMI(tk.Tk):
     def _update_quality(self) -> None:
         total = self._produced + self._rejects
         yield_rate = self._produced / total * 100 if total else 0.0
-        self._quality_var.set(f"First-pass yield: {yield_rate:.1f}%")
+        self._yield_var.set(f"{yield_rate:.1f}%")
 
     def _push_telemetry(self) -> None:
         total = self._produced + self._rejects
