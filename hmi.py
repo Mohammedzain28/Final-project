@@ -58,7 +58,7 @@ class InfluxDBWriter(threading.Thread):
             return
 
         url = os.getenv("INFLUX_URL", "http://localhost:8086")
-        token = os.getenv("INFLUX_TOKEN", "chair-demo-token")
+        token = os.getenv("INFLUX_TOKEN", "table-demo-token")
         org = os.getenv("INFLUX_ORG", "chair-factory")
         bucket = os.getenv("INFLUX_BUCKET", "factory")
         try:
@@ -79,11 +79,13 @@ class InfluxDBWriter(threading.Thread):
                     break
                 point = (
                     Point("chair_line")
-                    .tag("line", "A")
+                    .tag("line", "E10")
+                    .tag("source", "hmi")
                     .field("chairs_produced", int(data["chairs_produced"]))
                     .field("rejects", int(data["rejects"]))
                     .field("defect_rate", float(data["defect_rate"]))
                     .field("state", str(data["state"]))
+                    .field("state_code", int(data["state_code"]))
                     .time(datetime.now(timezone.utc))
                 )
                 try:
@@ -743,6 +745,7 @@ class ChairLineHMI(tk.Tk):
                 "rejects": self._rejects,
                 "defect_rate": (self._rejects / total) if total else 0.0,
                 "state": "running" if self._running else "idle",
+                "state_code": 1 if self._running else 0,
             }
         )
 

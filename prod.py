@@ -59,7 +59,7 @@ class Station(ABC):
 
 class ComponentMaker(Station):
     DEFECT_REASONS = {
-        "seat": "Seat dimensions out of tolerance",
+        "seat": "Seat dimensions or surface finish out of tolerance",
         "backrest": "Backrest drilling misaligned",
         "legs": "Leg length mismatch",
         "fasteners": "Fastener thread damaged",
@@ -106,7 +106,7 @@ class AssemblyStation(Station):
             serial=self._serial,
             components=parts,
             quality=Quality.DEFECTIVE if defective else Quality.OK,
-            defect_reason="Loose or misaligned frame joints" if defective else "",
+            defect_reason="Loose or misaligned chair frame joints" if defective else "",
         )
 
 
