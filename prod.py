@@ -7,8 +7,11 @@ import threading
 from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum, auto
 from typing import Callable, Deque
+
+from work_orders import BASE_DEFECT_RATE, DEFAULT_PARTS, PART_CATALOG
 
 
 class Quality(Enum):
@@ -22,6 +25,9 @@ class Component:
     serial: int
     quality: Quality = Quality.OK
     defect_reason: str = ""
+    variant: str = ""
+    machine: str = ""
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
@@ -31,6 +37,9 @@ class Chair:
     quality: Quality = Quality.OK
     defect_reason: str = ""
     packaged: bool = False
+    order_number: int = 0
+    order_name: str = "Production run"
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     def is_complete(self) -> bool:
         return set(self.components) == set(ProductionLine.COMPONENT_NAMES)
@@ -41,6 +50,9 @@ class Rejection:
     item: str
     station: str
     reason: str
+    order_number: int = 0
+    order_name: str = "Production run"
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class Station(ABC):
@@ -65,9 +77,12 @@ class ComponentMaker(Station):
         "fasteners": "Fastener thread damaged",
     }
 
-    def __init__(self, component_name: str, defect_rate: float) -> None:
+    def __init__(
+        self, component_name: str, defect_rate: float, variant: str
+    ) -> None:
         super().__init__(f"Make {component_name}", defect_rate)
         self.component_name = component_name
+        self.variant = variant
         self._serial = 0
 
     def process(self, _item=None) -> Component:
@@ -81,6 +96,8 @@ class ComponentMaker(Station):
             defect_reason=(
                 self.DEFECT_REASONS[self.component_name] if defective else ""
             ),
+            variant=self.variant,
+            machine=self.name,
         )
 
 
@@ -98,7 +115,12 @@ class AssemblyStation(Station):
         super().__init__("Chair assembly", defect_rate)
         self._serial = 0
 
-    def process(self, parts: dict[str, Component]) -> Chair:
+    def process(
+        self,
+        parts: dict[str, Component],
+        order_number: int = 0,
+        order_name: str = "Production run",
+    ) -> Chair:
         self._serial += 1
         self.processed += 1
         defective = random.random() < self.defect_rate
@@ -107,6 +129,8 @@ class AssemblyStation(Station):
             components=parts,
             quality=Quality.DEFECTIVE if defective else Quality.OK,
             defect_reason="Loose or misaligned frame joints" if defective else "",
+            order_number=order_number,
+            order_name=order_name,
         )
 
 
@@ -140,20 +164,47 @@ class ProductionLine:
 
     def __init__(
         self,
-        component_defect_rate: float = 0.05,
+        component_defect_rate: float | None = None,
         assembly_defect_rate: float = 0.02,
         *,
         stage_callback: StageCallback | None = None,
         reject_callback: RejectCallback | None = None,
         stop_event: threading.Event | None = None,
         stage_delay: float = 0.0,
+        component_variants: dict[str, str] | None = None,
+        defect_multipliers: dict[str, float] | None = None,
+        order_number: int = 0,
+        order_name: str = "Production run",
     ) -> None:
         if stage_delay < 0:
             raise ValueError("stage_delay cannot be negative")
-        self.makers = {
-            name: ComponentMaker(name, component_defect_rate)
-            for name in self.COMPONENT_NAMES
-        }
+        if component_defect_rate is not None and not 0 <= component_defect_rate <= 1:
+            raise ValueError("component_defect_rate must be between 0 and 1")
+        variants = dict(DEFAULT_PARTS)
+        if component_variants:
+            variants.update(component_variants)
+        multipliers = {name: 1.0 for name in self.COMPONENT_NAMES}
+        if defect_multipliers:
+            multipliers.update(defect_multipliers)
+        if set(variants) != set(self.COMPONENT_NAMES):
+            raise ValueError("component_variants must contain exactly the chair parts")
+        if set(multipliers) != set(self.COMPONENT_NAMES):
+            raise ValueError("defect_multipliers must contain exactly the chair parts")
+        for name, variant in variants.items():
+            if variant not in PART_CATALOG[name]:
+                raise ValueError(f"Unknown {name} variant: {variant}")
+        if any(value < 0 for value in multipliers.values()):
+            raise ValueError("defect multipliers cannot be negative")
+
+        self.makers = {}
+        for name in self.COMPONENT_NAMES:
+            base_rate = (
+                BASE_DEFECT_RATE[name]
+                if component_defect_rate is None
+                else component_defect_rate
+            )
+            rate = min(1.0, base_rate * multipliers[name])
+            self.makers[name] = ComponentMaker(name, rate, variants[name])
         self.qcs = {
             name: QualityControl(f"QC {name}")
             for name in self.COMPONENT_NAMES
@@ -170,6 +221,8 @@ class ProductionLine:
         self._reject_callback = reject_callback
         self._stop_event = stop_event or threading.Event()
         self._stage_delay = stage_delay
+        self.order_number = order_number
+        self.order_name = order_name
 
     def _visit(self, stage: str, component: str = "chair") -> bool:
         if self._stop_event.is_set():
@@ -202,6 +255,8 @@ class ProductionLine:
                             item=f"{name.title()} #{component.serial}",
                             station=f"QC {name}",
                             reason=component.defect_reason,
+                            order_number=self.order_number,
+                            order_name=self.order_name,
                         )
                     )
                     continue
@@ -215,7 +270,7 @@ class ProductionLine:
 
         if not self._visit("assembly"):
             return None
-        chair = self.assembly.process(parts)
+        chair = self.assembly.process(parts, self.order_number, self.order_name)
 
         if not self._visit("final_qc"):
             return None
@@ -226,6 +281,8 @@ class ProductionLine:
                     item=f"Chair #{chair.serial}",
                     station="Final inspection",
                     reason=chair.defect_reason or "Chair is missing a component",
+                    order_number=self.order_number,
+                    order_name=self.order_name,
                 )
             )
             return None

@@ -1,29 +1,31 @@
-# Chair Production Line
+# Chair Manufacturing Execution System
 
-A Python simulation of a chair manufacturing line, following the same file structure as the Ball Pen Production Line example.
+A Python production-line simulation and MES for manufacturing chairs. It follows the Ball Pen MES reference structure while using chair-specific components, recipes, defects, and traceability.
 
-The line fabricates and inspects four components—seat, backrest, legs, and fasteners—then assembles, inspects, and packages each chair. Defective parts and chairs are rejected with the station and reason shown in the HMI.
+Each chair is assembled from a seat, backrest, legs, and fasteners. The line fabricates and inspects each component, assembles the chair, performs final inspection, and packages accepted chairs. Defective components and assemblies are recorded with their station and reason.
 
 ## Run
 
-Requires Python 3.10+ and a desktop session for Tkinter.
+Requires Python 3.10+ and a desktop session for Tkinter:
 
 ```powershell
-python hmi.py
+python mes_hmi.py
 ```
 
-The HMI has **START**, **STOP**, and **RESET** controls, production counters, a process view, and a defect log. Run `python prod.py` to see the backend simulation in the terminal. Run `python anim.py` to regenerate `chair_production_line.gif`.
+The HMI supports configurable work-order queues (up to six orders), per-order chair quantities, component variant selection, saved recipes, live production/yield counts, a rejection history, and chair/component genealogy. Completed work orders advance automatically. The **PDF REPORT** button saves a report of all production, rejects, work orders, and traceability recorded during the current application session. The report uses the Python standard library.
 
-For InfluxDB telemetry, install the optional client with `python -m pip install influxdb-client` and run an InfluxDB 2.x instance. The HMI writes to `http://localhost:8086`, organization `chair-factory`, bucket `factory`, using the token `chair-demo-token` by default. Override these with `INFLUX_URL`, `INFLUX_ORG`, `INFLUX_BUCKET`, and `INFLUX_TOKEN`. If the client is not installed, the production simulation still works without telemetry.
+Run the backend in a terminal with `python prod.py`. Regenerate the line animation with `python anim.py` (install `matplotlib` and `Pillow` first).
 
-To create a Grafana dashboard, connect Grafana to the same InfluxDB instance and query measurement `chair_line`. The HMI records `chairs_produced`, `rejects`, `defect_rate`, and `state`.
+## Optional telemetry
+
+To send telemetry to an InfluxDB 2.x instance, install `influxdb-client`. The HMI writes measurement `chair_line` to `http://localhost:8086`, organization `chair-factory`, bucket `factory`, and token `chair-demo-token` by default. Override these values with `INFLUX_URL`, `INFLUX_ORG`, `INFLUX_BUCKET`, and `INFLUX_TOKEN`. The line works without InfluxDB. Grafana can query `chairs_produced`, `rejects`, `defect_rate`, and `state` from `chair_line`.
 
 ## Files
 
-- `prod.py` — chair components, stations, quality control, and production logic.
-- `hmi.py` — operator interface and optional InfluxDB writer.
-- `anim.py` — production-line animation generator.
-- `chair_production_line.gif` — generated animation.
-- `README.md` — setup and project notes.
+- `prod.py` — chair components, assembly, inspection, and line simulation.
+- `work_orders.py` — chair variants, order validation, and saved recipes.
+- `mes.py` — thread-safe MES counters, status, traceability, and PDF report writer.
+- `hmi.py` / `mes_hmi.py` — operator interface and MES entry point.
+- `anim.py` / `chair_production_line.gif` — animated production-line reference.
 
-AI was used to help create and adapt this project. Review the code and include the AI-use disclosure, relevant prompts, corrections, and benefits in the assignment appendix.
+AI was used to help create and adapt this project. Include the relevant prompts, generated outputs, corrections, and benefits in the assignment appendix, and review the implementation before submission.

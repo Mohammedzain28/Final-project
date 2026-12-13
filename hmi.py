@@ -10,9 +10,20 @@ import threading
 import time
 import tkinter as tk
 from datetime import datetime, timezone
-from tkinter import ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
+from mes import LineStatus, MES, write_production_report
 from prod import ProductionLine, Rejection
+from work_orders import (
+    COMPONENT_NAMES,
+    DEFAULT_PARTS,
+    MAX_ORDERS,
+    PART_CATALOG,
+    WorkOrder,
+    default_work_orders,
+    load_presets,
+    save_preset,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -165,6 +176,8 @@ EVENT_PRODUCT = "product"
 EVENT_STATUS = "status"
 EVENT_STOPPED = "stopped"
 EVENT_ERROR = "error"
+EVENT_ORDER_STARTED = "order_started"
+EVENT_ORDER_FINISHED = "order_finished"
 STAGE_DELAY = 0.35
 FLASH_MS = 700
 
@@ -221,21 +234,213 @@ def _round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r, **kw) -> int:
     return canvas.create_polygon(pts, smooth=True, **kw)
 
 
+class WorkOrderRow:
+    """Editable chair build specification in the work-order dialog."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        number: int,
+        order: WorkOrder,
+        preset_saved,
+    ) -> None:
+        self.frame = tk.Frame(parent, bg=SURFACE_2, padx=10, pady=8)
+        self.frame.pack(fill="x", pady=4)
+        self._preset_saved = preset_saved
+        top = tk.Frame(self.frame, bg=SURFACE_2)
+        top.pack(fill="x")
+        tk.Label(
+            top, text=f"Order {number}", bg=SURFACE_2, fg=ACCENT,
+            font=(FONT, 10, "bold"), width=11, anchor="w",
+        ).pack(side="left")
+        tk.Label(top, text="Name", bg=SURFACE_2, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        self.name_var = tk.StringVar(value=order.name)
+        tk.Entry(top, textvariable=self.name_var, width=24).pack(side="left", padx=(5, 16))
+        tk.Label(top, text="Quantity", bg=SURFACE_2, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        self.quantity_var = tk.StringVar(value=str(order.quantity))
+        tk.Entry(top, textvariable=self.quantity_var, width=8).pack(side="left", padx=5)
+
+        parts = tk.Frame(self.frame, bg=SURFACE_2)
+        parts.pack(fill="x", pady=(7, 0))
+        self.part_vars: dict[str, tk.StringVar] = {}
+        for column, component in enumerate(COMPONENT_NAMES):
+            part_box = tk.Frame(parts, bg=SURFACE_2)
+            part_box.grid(row=0, column=column, sticky="ew", padx=(0, 10))
+            parts.columnconfigure(column, weight=1)
+            tk.Label(
+                part_box, text=component.title(), bg=SURFACE_2, fg=MUTED,
+                font=(FONT, 8, "bold"),
+            ).pack(anchor="w")
+            value = tk.StringVar(value=order.part(component))
+            ttk.Combobox(
+                part_box,
+                textvariable=value,
+                values=tuple(PART_CATALOG[component]),
+                state="readonly",
+                width=22,
+            ).pack(fill="x", pady=(2, 0))
+            self.part_vars[component] = value
+
+        recipe = tk.Frame(self.frame, bg=SURFACE_2)
+        recipe.pack(fill="x", pady=(7, 0))
+        tk.Label(
+            recipe, text="Recipe", bg=SURFACE_2, fg=MUTED, font=(FONT, 9)
+        ).pack(side="left")
+        self.preset_var = tk.StringVar()
+        self.preset_box = ttk.Combobox(
+            recipe,
+            textvariable=self.preset_var,
+            values=tuple(sorted(load_presets())),
+            state="readonly",
+            width=24,
+        )
+        self.preset_box.pack(side="left", padx=6)
+        tk.Button(recipe, text="Load", command=self._load_preset).pack(side="left")
+        tk.Button(recipe, text="Save recipe", command=self._save_preset).pack(
+            side="left", padx=5
+        )
+
+    def _load_preset(self) -> None:
+        name = self.preset_var.get()
+        if not name:
+            return
+        preset = load_presets().get(name)
+        if preset:
+            for component, variable in self.part_vars.items():
+                variable.set(preset[component])
+
+    def _save_preset(self) -> None:
+        name = simpledialog.askstring(
+            "Save chair recipe",
+            "Enter a name for this component combination:",
+            parent=self.frame.winfo_toplevel(),
+        )
+        if not name:
+            return
+        try:
+            save_preset(name, {name: variable.get() for name, variable in self.part_vars.items()})
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Could not save recipe", str(exc), parent=self.frame)
+            return
+        self._preset_saved()
+        self.preset_var.set(name.strip())
+
+    def to_work_order(self, order_number: int) -> WorkOrder:
+        try:
+            quantity = int(self.quantity_var.get())
+        except ValueError as exc:
+            raise ValueError(f"Order {order_number}: quantity must be a whole number") from exc
+        return WorkOrder(
+            order_number=order_number,
+            name=self.name_var.get().strip(),
+            quantity=quantity,
+            parts={name: variable.get() for name, variable in self.part_vars.items()},
+        )
+
+    def destroy(self) -> None:
+        self.frame.destroy()
+
+
+class WorkOrderDialog(tk.Toplevel):
+    """Configure the queued chair batches and save reusable part recipes."""
+
+    def __init__(self, parent: tk.Widget, orders: list[WorkOrder], on_apply) -> None:
+        super().__init__(parent)
+        self.title("Chair work orders")
+        self.configure(bg=BG)
+        self.geometry("1240x850")
+        self.minsize(1000, 600)
+        self.transient(parent)
+        self.grab_set()
+        self._on_apply = on_apply
+        self._rows: list[WorkOrderRow] = []
+
+        tk.Label(
+            self, text="WORK ORDER QUEUE", bg=BG, fg=ACCENT,
+            font=(FONT, 15, "bold"),
+        ).pack(anchor="w", padx=18, pady=(14, 2))
+        tk.Label(
+            self,
+            text="Choose chair variants and quantities. Work orders run in the listed order.",
+            bg=BG, fg=MUTED, font=(FONT, 10),
+        ).pack(anchor="w", padx=18, pady=(0, 10))
+
+        count_row = tk.Frame(self, bg=BG)
+        count_row.pack(fill="x", padx=18, pady=(0, 8))
+        tk.Label(count_row, text="Number of orders", bg=BG, fg=FG).pack(side="left")
+        self._count_var = tk.StringVar(value=str(max(1, len(orders))))
+        tk.Spinbox(
+            count_row, from_=1, to=MAX_ORDERS, width=4,
+            textvariable=self._count_var, command=self._resize_rows,
+        ).pack(side="left", padx=8)
+        tk.Button(count_row, text="Apply count", command=self._resize_rows).pack(side="left")
+
+        self._rows_frame = tk.Frame(self, bg=BG, padx=18)
+        self._rows_frame.pack(fill="both", expand=True)
+        for order in orders or [WorkOrder(1, "Standard Chair", 10)]:
+            self._add_row(order)
+
+        actions = tk.Frame(self, bg=BG, pady=12)
+        actions.pack()
+        tk.Button(
+            actions, text="Apply work orders", command=self._apply,
+            bg=GREEN, fg="#ffffff", padx=12, pady=7,
+        ).pack(side="left", padx=5)
+        tk.Button(actions, text="Cancel", command=self.destroy, padx=12, pady=7).pack(
+            side="left", padx=5
+        )
+
+    def _add_row(self, order: WorkOrder) -> None:
+        self._rows.append(
+            WorkOrderRow(self._rows_frame, len(self._rows) + 1, order, self._refresh_presets)
+        )
+
+    def _refresh_presets(self) -> None:
+        names = tuple(sorted(load_presets()))
+        for row in self._rows:
+            row.preset_box.configure(values=names)
+
+    def _resize_rows(self) -> None:
+        try:
+            count = max(1, min(MAX_ORDERS, int(self._count_var.get())))
+        except ValueError:
+            count = len(self._rows)
+        self._count_var.set(str(count))
+        while len(self._rows) < count:
+            number = len(self._rows) + 1
+            self._add_row(WorkOrder(number, f"Chair Order {number}", 10))
+        while len(self._rows) > count:
+            self._rows.pop().destroy()
+
+    def _apply(self) -> None:
+        try:
+            orders = [row.to_work_order(i) for i, row in enumerate(self._rows, start=1)]
+        except ValueError as exc:
+            messagebox.showerror("Invalid work order", str(exc), parent=self)
+            return
+        self._on_apply(orders)
+        self.destroy()
+
+
 class ChairLineHMI(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Chair Production Line | Operator HMI")
+        self.title("Chair MES | Manufacturing Execution System")
         self.configure(bg=BG)
-        self.geometry("1200x880")
-        self.minsize(1000, 760)
+        self.geometry("1360x1040")
+        self.minsize(1080, 820)
         self._events: queue.Queue[dict] = queue.Queue()
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._running = False
         self._faulted = False
         self._closed = False
-        self._produced = 0
-        self._rejects = 0
+        self._mes = MES()
+        self._next_order_number = 1
+        self._configured_orders = self._allocate_order_numbers(default_work_orders())
+        self._pending_orders = list(self._configured_orders)
+        self._current_order: WorkOrder | None = None
+        self._produced, self._rejects = self._mes.totals()
         self._run_seconds = 0.0
         self._run_started: float | None = None
         self._active_stage: str | None = None
@@ -258,6 +463,7 @@ class ChairLineHMI(tk.Tk):
 
         self._build_kpis(content)
         self._build_controls(content)
+        self._build_queue_summary(content)
         self._build_pipeline(content)
         self._build_log(content)
 
@@ -354,6 +560,14 @@ class ChairLineHMI(tk.Tk):
         self._stop_button.pack(side="left", padx=(0, 10))
         self._reset_button = FlatButton(inner, "↺  RESET", BLUE, BLUE_HOVER, self._reset)
         self._reset_button.pack(side="left")
+        self._orders_button = FlatButton(
+            inner, "⚙  WORK ORDERS", ACCENT, BLUE_HOVER, self._configure_orders
+        )
+        self._orders_button.pack(side="left", padx=(10, 10))
+        self._report_button = FlatButton(
+            inner, "↓  PDF REPORT", GREEN, GREEN_HOVER, self._download_report
+        )
+        self._report_button.pack(side="left")
 
         step_box = tk.Frame(inner, bg=SURFACE)
         step_box.pack(side="right")
@@ -365,6 +579,21 @@ class ChairLineHMI(tk.Tk):
             step_box, textvariable=self._step_var, bg=SURFACE, fg=ACCENT,
             font=(FONT, 14, "bold"),
         ).pack(anchor="e")
+
+    def _build_queue_summary(self, parent: tk.Misc) -> None:
+        card = self._card(parent, fill="x", pady=(0, 16))
+        inner = tk.Frame(card, bg=SURFACE, padx=18, pady=10)
+        inner.pack(fill="x")
+        tk.Label(
+            inner, text="WORK ORDER QUEUE", bg=SURFACE, fg=MUTED,
+            font=(FONT, 9, "bold"),
+        ).pack(side="left")
+        self._queue_summary_var = tk.StringVar()
+        tk.Label(
+            inner, textvariable=self._queue_summary_var, bg=SURFACE, fg=FG,
+            font=(FONT, 10),
+        ).pack(side="left", padx=12)
+        self._update_queue_summary()
 
     def _build_pipeline(self, parent: tk.Misc) -> None:
         card = self._card(parent, fill="x", pady=(0, 16))
@@ -485,15 +714,38 @@ class ChairLineHMI(tk.Tk):
         self._style_stage(stage)
 
     def _build_log(self, parent: tk.Misc) -> None:
-        card = self._card(parent, fill="both", expand=True)
-        head = tk.Frame(card, bg=SURFACE, padx=18, pady=12)
-        head.pack(fill="x")
-        self._section_title(head, "DEFECT LOG", bg=SURFACE).pack(side="left")
+        notebook = ttk.Notebook(parent)
+        notebook.pack(fill="both", expand=True)
+        defects_tab = tk.Frame(notebook, bg=SURFACE)
+        genealogy_tab = tk.Frame(notebook, bg=SURFACE)
+        notebook.add(defects_tab, text="Defect history")
+        notebook.add(genealogy_tab, text="Chair traceability")
+        defect_header = tk.Frame(defects_tab, bg=SURFACE, padx=14, pady=8)
+        defect_header.pack(fill="x")
+        tk.Label(
+            defect_header,
+            text="Rejected parts and chairs",
+            bg=SURFACE,
+            fg=FG,
+            font=(FONT, 10, "bold"),
+        ).pack(side="left")
         self._log_count_var = tk.StringVar(value="0 events")
         tk.Label(
-            head, textvariable=self._log_count_var, bg=SURFACE, fg=SUBTLE, font=(FONT, 9),
+            defect_header,
+            textvariable=self._log_count_var,
+            bg=SURFACE,
+            fg=SUBTLE,
+            font=(FONT, 9),
         ).pack(side="right")
-
+        genealogy_header = tk.Frame(genealogy_tab, bg=SURFACE, padx=14, pady=8)
+        genealogy_header.pack(fill="x")
+        tk.Label(
+            genealogy_header,
+            text="Shipped chairs and their component genealogy",
+            bg=SURFACE,
+            fg=FG,
+            font=(FONT, 10, "bold"),
+        ).pack(anchor="w")
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure(
@@ -539,51 +791,191 @@ class ChairLineHMI(tk.Tk):
             arrowcolor=[("disabled", SUBTLE)],
         )
 
-        body = tk.Frame(card, bg=SURFACE, padx=12)
-        body.pack(fill="both", expand=True, pady=(0, 12))
         self._log = ttk.Treeview(
-            body,
-            columns=("time", "item", "station", "reason"),
+            defects_tab,
+            columns=("order", "time", "item", "station", "reason"),
             show="headings",
             style="Chair.Treeview",
             height=7,
         )
         for col, title, width, stretch in (
-            ("time", "Time", 90, False),
+            ("order", "Work order", 130, False),
+            ("time", "Time", 150, False),
             ("item", "Item", 170, False),
             ("station", "Station", 180, False),
-            ("reason", "Reason", 480, True),
+            ("reason", "Reason", 460, True),
         ):
             self._log.heading(col, text=title, anchor="w")
             self._log.column(col, width=width, anchor="w", stretch=stretch)
-        scrollbar = ttk.Scrollbar(
-            body, orient="vertical", command=self._log.yview,
+        log_scrollbar = ttk.Scrollbar(
+            defects_tab, orient="vertical", command=self._log.yview,
             style="Chair.Vertical.TScrollbar",
         )
-        self._log.configure(yscrollcommand=scrollbar.set)
-        self._log.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        self._log.configure(yscrollcommand=log_scrollbar.set)
+        self._log.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=12)
+        log_scrollbar.pack(side="right", fill="y", padx=(0, 12), pady=12)
         self._log.tag_configure("odd", background=SURFACE)
         self._log.tag_configure("even", background="#162036")
         self._log.tag_configure("fault", foreground=RED)
+
+        self._genealogy = ttk.Treeview(
+            genealogy_tab,
+            columns=("variant", "machine", "timestamp"),
+            show="tree headings",
+            style="Chair.Treeview",
+            height=7,
+        )
+        self._genealogy.heading("#0", text="Chair / component", anchor="w")
+        self._genealogy.column("#0", width=250, anchor="w")
+        for col, title, width in (
+            ("variant", "Variant", 250),
+            ("machine", "Station", 200),
+            ("timestamp", "Timestamp", 240),
+        ):
+            self._genealogy.heading(col, text=title, anchor="w")
+            self._genealogy.column(col, width=width, anchor="w")
+        genealogy_scrollbar = ttk.Scrollbar(
+            genealogy_tab, orient="vertical", command=self._genealogy.yview,
+            style="Chair.Vertical.TScrollbar",
+        )
+        self._genealogy.configure(yscrollcommand=genealogy_scrollbar.set)
+        self._genealogy.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=12)
+        genealogy_scrollbar.pack(side="right", fill="y", padx=(0, 12), pady=12)
 
     # ── State helpers ────────────────────────────────────────────────────────
     def _set_status(self, text: str, kind: str) -> None:
         self._status_var.set(text.upper())
         self._status_dot.configure(fg=STATUS_COLORS.get(kind, MUTED))
 
-    def _add_log_row(self, item: str, station: str, reason: str, *, fault: bool = False) -> None:
+    def _add_log_row(
+        self,
+        item: str,
+        station: str,
+        reason: str,
+        *,
+        order_number: int | str = "—",
+        timestamp: datetime | None = None,
+        fault: bool = False,
+    ) -> None:
         count = len(self._log.get_children())
         tags = ["even" if count % 2 else "odd"]
         if fault:
             tags.append("fault")
+        happened = timestamp or datetime.now().astimezone()
         self._log.insert(
             "", "end",
-            values=(time.strftime("%H:%M:%S"), item, station, reason),
+            values=(
+                f"#{order_number}" if order_number != "—" else "—",
+                happened.astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+                item,
+                station,
+                reason,
+            ),
             tags=tags,
         )
         self._log.yview_moveto(1.0)
         self._log_count_var.set(f"{count + 1} event{'s' if count else ''}")
+
+    def _insert_genealogy(self, chair) -> None:
+        timestamp = chair.timestamp.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        parent = self._genealogy.insert(
+            "",
+            "end",
+            text=f"Chair #{chair.serial} · Order #{chair.order_number} {chair.order_name}",
+            values=("", "Assembly", timestamp),
+            open=True,
+        )
+        for name, component in chair.components.items():
+            component_time = component.timestamp.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            self._genealogy.insert(
+                parent,
+                "end",
+                text=f"{name.title()} #{component.serial}",
+                values=(component.variant, component.machine, component_time),
+            )
+
+    def _allocate_order_numbers(self, orders: list[WorkOrder]) -> list[WorkOrder]:
+        numbered = []
+        for order in orders:
+            numbered.append(
+                WorkOrder(
+                    self._next_order_number,
+                    order.name,
+                    order.quantity,
+                    dict(order.parts),
+                )
+            )
+            self._next_order_number += 1
+        return numbered
+
+    def _update_queue_summary(self) -> None:
+        current = self._current_order
+        next_order = self._pending_orders[0] if self._pending_orders else None
+        if current:
+            data = self._mes.data(current.order_number)
+            text = (
+                f"Current: #{current.order_number} {current.name}  ·  "
+                f"Shipped {data.produced}/{data.target}  ·  "
+                f"Rejected {data.rejected}  ·  Yield {data.yield_pct():.1f}%"
+            )
+            if next_order:
+                text += f"  ·  Next: #{next_order.order_number} {next_order.name}"
+            else:
+                text += "  ·  No more queued orders"
+        elif next_order:
+            text = (
+                f"{len(self._pending_orders)} order(s) waiting  ·  "
+                f"Next: #{next_order.order_number} {next_order.name}"
+            )
+        else:
+            text = "Queue complete  ·  Configure new work orders to produce more chairs"
+        self._queue_summary_var.set(text)
+
+    def _configure_orders(self) -> None:
+        if self._running:
+            messagebox.showwarning(
+                "Production running",
+                "Stop production before changing the work-order queue.",
+                parent=self,
+            )
+            return
+        WorkOrderDialog(self, list(self._configured_orders), self._apply_work_orders)
+
+    def _apply_work_orders(self, orders: list[WorkOrder]) -> None:
+        self._configured_orders = self._allocate_order_numbers(orders)
+        self._pending_orders = list(self._configured_orders)
+        self._faulted = False
+        self._start_button.set_enabled(bool(self._pending_orders))
+        self._orders_button.set_enabled(True)
+        self._set_status("Idle", "idle")
+        self._step_var.set("Work orders ready")
+        self._update_queue_summary()
+
+    def _download_report(self) -> None:
+        filename = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save chair production report",
+            defaultextension=".pdf",
+            initialfile=f"chair_production_report_{datetime.now():%Y%m%d_%H%M%S}.pdf",
+            filetypes=(("PDF document", "*.pdf"),),
+        )
+        if not filename:
+            return
+        try:
+            write_production_report(
+                filename,
+                self._mes.report_snapshot(),
+                self._elapsed(),
+            )
+        except Exception as exc:
+            logger.exception("Could not write chair production report")
+            messagebox.showerror("Report export failed", str(exc), parent=self)
+            return
+        messagebox.showinfo(
+            "Report saved",
+            f"Production report saved to:\n{filename}",
+            parent=self,
+        )
 
     def _elapsed(self) -> float:
         extra = time.monotonic() - self._run_started if self._run_started else 0.0
@@ -613,6 +1005,19 @@ class ChairLineHMI(tk.Tk):
     def _start(self) -> None:
         if self._running or self._faulted:
             return
+        if not self._pending_orders:
+            messagebox.showinfo(
+                "No work orders",
+                "Configure at least one chair work order before starting.",
+                parent=self,
+            )
+            return
+        orders = list(self._pending_orders)
+        try:
+            self._mes.configure(orders)
+        except ValueError as exc:
+            messagebox.showerror("Work-order error", str(exc), parent=self)
+            return
         self._running = True
         self._stop_event.clear()
         random.seed()
@@ -622,31 +1027,105 @@ class ChairLineHMI(tk.Tk):
         self._start_button.set_enabled(False)
         self._stop_button.set_enabled(True)
         self._reset_button.set_enabled(False)
-        self._worker = threading.Thread(target=self._run_line, daemon=True)
+        self._orders_button.set_enabled(False)
+        self._worker = threading.Thread(
+            target=self._run_queue, args=(orders,), daemon=True
+        )
         self._worker.start()
         self._push_telemetry()
 
-    def _run_line(self) -> None:
-        def stage_event(stage: str, component: str) -> None:
-            self._events.put({"type": EVENT_STAGE, "stage": stage, "component": component})
-
-        def reject_event(rejection: Rejection) -> None:
-            self._events.put({"type": EVENT_REJECT, "rejection": rejection})
-
-        line = ProductionLine(
-            stage_callback=stage_event,
-            reject_callback=reject_event,
-            stop_event=self._stop_event,
-            stage_delay=STAGE_DELAY,
-        )
-        self._events.put({"type": EVENT_STATUS, "message": "Running"})
+    def _run_queue(self, orders: list[WorkOrder]) -> None:
+        current_order: WorkOrder | None = None
         try:
-            while not self._stop_event.is_set():
-                chair = line.produce_one()
-                if chair is not None:
-                    self._events.put({"type": EVENT_PRODUCT})
+            for order in orders:
+                if self._stop_event.is_set():
+                    break
+                current_order = order
+                self._events.put({"type": EVENT_ORDER_STARTED, "order": order})
+                line_data = self._mes.data(order.order_number)
+                remaining = max(0, order.quantity - line_data.produced)
+                if not remaining:
+                    self._mes.set_status(order.order_number, LineStatus.DONE)
+                    self._events.put(
+                        {
+                            "type": EVENT_ORDER_FINISHED,
+                            "order": order,
+                            "status": LineStatus.DONE,
+                        }
+                    )
+                    continue
+                self._mes.set_status(order.order_number, LineStatus.RUNNING)
+
+                def stage_event(stage: str, component: str) -> None:
+                    self._events.put(
+                        {
+                            "type": EVENT_STAGE,
+                            "order_number": order.order_number,
+                            "stage": stage,
+                            "component": component,
+                        }
+                    )
+
+                def reject_event(rejection: Rejection) -> None:
+                    self._mes.record_rejected(order.order_number, rejection)
+                    self._events.put(
+                        {
+                            "type": EVENT_REJECT,
+                            "order_number": order.order_number,
+                            "rejection": rejection,
+                        }
+                    )
+
+                line = ProductionLine(
+                    stage_callback=stage_event,
+                    reject_callback=reject_event,
+                    stop_event=self._stop_event,
+                    stage_delay=STAGE_DELAY,
+                    component_variants=order.parts,
+                    defect_multipliers=order.multipliers(),
+                    order_number=order.order_number,
+                    order_name=order.name,
+                )
+                produced_this_run = 0
+                while produced_this_run < remaining and not self._stop_event.is_set():
+                    chair = line.produce_one()
+                    if chair is not None:
+                        self._mes.record_produced(order.order_number, chair)
+                        produced_this_run += 1
+                        self._events.put(
+                            {
+                                "type": EVENT_PRODUCT,
+                                "order_number": order.order_number,
+                                "chair": chair,
+                            }
+                        )
+
+                status = (
+                    LineStatus.DONE
+                    if self._mes.data(order.order_number).target_met()
+                    else LineStatus.STOPPED
+                )
+                self._mes.set_status(order.order_number, status)
+                self._events.put(
+                    {
+                        "type": EVENT_ORDER_FINISHED,
+                        "order": order,
+                        "status": status,
+                    }
+                )
+                if self._stop_event.is_set():
+                    break
         except Exception as exc:
-            logger.exception("Production line stopped because of an unexpected error")
+            logger.exception("Chair MES production queue stopped unexpectedly")
+            if current_order is not None:
+                self._mes.set_status(current_order.order_number, LineStatus.STOPPED)
+                self._events.put(
+                    {
+                        "type": EVENT_ORDER_FINISHED,
+                        "order": current_order,
+                        "status": LineStatus.STOPPED,
+                    }
+                )
             self._events.put({"type": EVENT_ERROR, "message": str(exc)})
         finally:
             self._events.put({"type": EVENT_STOPPED})
@@ -661,19 +1140,14 @@ class ChairLineHMI(tk.Tk):
         if self._running:
             return
         self._faulted = False
-        self._produced = 0
-        self._rejects = 0
-        self._run_seconds = 0.0
-        self._run_started = None
-        self._produced_var.set("0")
-        self._rejects_var.set("0")
-        self._yield_var.set("—")
-        self._rate_var.set("0.0")
-        self._log.delete(*self._log.get_children())
-        self._log_count_var.set("0 events")
+        self._produced, self._rejects = self._mes.totals()
+        self._produced_var.set(str(self._produced))
+        self._rejects_var.set(str(self._rejects))
+        self._update_quality()
         self._set_status("Idle", "idle")
-        self._step_var.set("Ready to start")
-        self._start_button.set_enabled(True)
+        self._step_var.set("MES history retained")
+        self._start_button.set_enabled(bool(self._pending_orders))
+        self._orders_button.set_enabled(True)
         self._set_active_stage(None)
         self._push_telemetry()
 
@@ -683,25 +1157,69 @@ class ChairLineHMI(tk.Tk):
             while True:
                 event = self._events.get_nowait()
                 event_type = event["type"]
+                if event_type == EVENT_ORDER_STARTED:
+                    order: WorkOrder = event["order"]
+                    self._current_order = order
+                    self._pending_orders = [
+                        queued
+                        for queued in self._pending_orders
+                        if queued.order_number != order.order_number
+                    ]
+                    self._step_var.set(f"Starting Order #{order.order_number}: {order.name}")
+                    self._update_queue_summary()
                 if event_type == EVENT_STAGE:
+                    if (
+                        self._current_order is None
+                        or event.get("order_number") != self._current_order.order_number
+                    ):
+                        continue
                     stage = event["stage"]
                     self._step_var.set(STAGES.get(stage, stage.replace("_", " ").title()))
                     self._set_active_stage(stage)
                 elif event_type == EVENT_REJECT:
                     rejection: Rejection = event["rejection"]
-                    self._rejects += 1
+                    self._produced, self._rejects = self._mes.totals()
                     self._rejects_var.set(str(self._rejects))
-                    self._add_log_row(rejection.item, rejection.station, rejection.reason)
+                    self._produced_var.set(str(self._produced))
+                    self._add_log_row(
+                        rejection.item,
+                        rejection.station,
+                        rejection.reason,
+                        order_number=rejection.order_number,
+                        timestamp=rejection.timestamp,
+                    )
                     stage = self._station_stage(rejection.station)
                     if stage:
                         self._flash_stage(stage)
                     self._update_quality()
+                    self._update_queue_summary()
                     self._push_telemetry()
                 elif event_type == EVENT_PRODUCT:
-                    self._produced += 1
+                    self._produced, self._rejects = self._mes.totals()
                     self._produced_var.set(str(self._produced))
+                    self._rejects_var.set(str(self._rejects))
+                    self._insert_genealogy(event["chair"])
                     self._update_quality()
+                    self._update_queue_summary()
                     self._push_telemetry()
+                elif event_type == EVENT_ORDER_FINISHED:
+                    order = event["order"]
+                    status: LineStatus = event["status"]
+                    if (
+                        status is LineStatus.STOPPED
+                        and self._mes.data(order.order_number).produced < order.quantity
+                        and all(
+                            queued.order_number != order.order_number
+                            for queued in self._pending_orders
+                        )
+                    ):
+                        self._pending_orders.insert(0, order)
+                    if (
+                        self._current_order is not None
+                        and self._current_order.order_number == order.order_number
+                    ):
+                        self._current_order = None
+                    self._update_queue_summary()
                 elif event_type == EVENT_STATUS:
                     self._set_status(event["message"], "running")
                 elif event_type == EVENT_ERROR:
@@ -717,13 +1235,20 @@ class ChairLineHMI(tk.Tk):
                     if not self._closed:
                         if self._faulted:
                             self._set_status("Fault — reset required", "fault")
+                        elif not self._pending_orders and self._current_order is None:
+                            self._set_status("Queue complete", "stopped")
+                            self._step_var.set("All work orders completed")
                         else:
                             self._set_status("Stopped", "stopped")
                             self._step_var.set("Line stopped")
                         self._set_active_stage(None)
-                        self._start_button.set_enabled(not self._faulted)
+                        self._start_button.set_enabled(
+                            bool(self._pending_orders) and not self._faulted
+                        )
                         self._stop_button.set_enabled(False)
                         self._reset_button.set_enabled(True)
+                        self._orders_button.set_enabled(True)
+                        self._update_queue_summary()
                         self._push_telemetry()
         except queue.Empty:
             pass
